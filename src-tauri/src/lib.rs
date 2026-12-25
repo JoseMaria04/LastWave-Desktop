@@ -388,6 +388,73 @@ fn media_controls_host_hwnd() -> isize {
     }
 }
 
+/// The main window starts hidden (`visible: false`) so the native window and WebView2 never
+/// flash white before the UI paints. The frontend calls this after its first frame; a timer in
+/// `setup` reveals the window anyway if the frontend never does.
+static MAIN_WINDOW_REVEALED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn main_window_starts_maximized(app: &tauri::AppHandle) -> bool {
+    app.config()
+        .app
+        .windows
+        .first()
+        .map(|c| c.maximized)
+        .unwrap_or(false)
+}
+
+/// DWM cloaking keeps a window "visible" (so WebView2 renders its first frames) while nothing
+/// reaches the screen.
+#[cfg(windows)]
+fn set_window_cloaked(win: &tauri::WebviewWindow, cloaked: bool) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const i32, size: u32) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    if let Ok(hwnd) = win.hwnd() {
+        let value: i32 = cloaked as i32;
+        unsafe {
+            DwmSetWindowAttribute(hwnd.0 as isize, DWMWA_CLOAK, &value, 4);
+        }
+    }
+}
+
+/// Windows: show the main window cloaked right away so the UI can paint behind the scenes.
+#[cfg(windows)]
+fn prepare_main_window_cloaked(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        set_window_cloaked(&win, true);
+        if main_window_starts_maximized(app) {
+            let _ = win.maximize();
+        }
+        let _ = win.show();
+    }
+}
+
+fn reveal_main_window(app: &tauri::AppHandle) {
+    if MAIN_WINDOW_REVEALED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        set_window_cloaked(&win, false);
+        #[cfg(not(windows))]
+        {
+            if main_window_starts_maximized(app) {
+                let _ = win.maximize();
+            }
+            let _ = win.show();
+        }
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn main_window_ready(app: tauri::AppHandle) {
+    reveal_main_window(&app);
+}
+
 /// Spectrum frames only flow while the main window can show them (see `set_view_visible`).
 fn app_spectrum_visible(app: &tauri::AppHandle, visible: bool) {
     if let Some(state) = app.try_state::<AppState>() {
@@ -781,6 +848,17 @@ pub fn run() {
                 crate::audio::allocator_tuning::tune_linux_webview(&win);
             }
             #[cfg(windows)]
+            prepare_main_window_cloaked(app.handle());
+            {
+                // Fallback: never leave the hidden main window invisible if the UI fails to load.
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let h = handle.clone();
+                    let _ = handle.run_on_main_thread(move || reveal_main_window(&h));
+                });
+            }
+            #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
                 // Dark Mica from the first frame; the theme retints it via set_window_material.
                 let _ = window_vibrancy::apply_mica(&win, Some(true));
@@ -1074,6 +1152,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            main_window_ready,
             // commands::player
             commands::companion::companion_status,
             commands::companion::companion_configure,

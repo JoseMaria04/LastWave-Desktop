@@ -150,6 +150,13 @@
     });
 
     if (isTauriRuntime()) {
+      // The main window starts hidden; reveal it once the first UI frame has painted so it
+      // never flashes white.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          void ipcInvoke('main_window_ready').catch(() => {});
+        }),
+      );
       void settingsStore.loadFromBackend().then((all) => {
         featuresStore.hydrateFromPrefs(all);
         playerStore.hydrateFromPrefs(all);
